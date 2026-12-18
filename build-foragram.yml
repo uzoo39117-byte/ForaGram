@@ -1,0 +1,256 @@
+name: Build ForaGram
+# Fayl yo'li repoda: .github/workflows/build-foragram.yml
+# Kerak secrets: TG_API_ID, TG_API_HASH (my.telegram.org dan)
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [standart, tabbar]
+    steps:
+      - name: Telegram Android manba kodi
+        uses: actions/checkout@v4
+        with:
+          repository: DrKLO/Telegram
+          path: tg
+          submodules: recursive
+
+      - name: ForaGram repo (ikonka uchun)
+        uses: actions/checkout@v4
+        with:
+          path: nice
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: NDK va CMake
+        run: |
+          SDKM=$(ls $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | head -1)
+          echo "sdkmanager: $SDKM"
+          yes | $SDKM --sdk_root=$ANDROID_HOME --licenses > /dev/null || true
+          for p in "platforms;android-33" "build-tools;33.0.0" "ndk;21.4.7075529" "cmake;3.10.2.4988"; do
+            $SDKM --sdk_root=$ANDROID_HOME "$p" || echo "OGOHLANTIRISH: $p o'rnatilmadi, gradle o'zi yuklaydi"
+          done
+          true
+
+      - name: ForaGram qilib sozlash
+        working-directory: tg
+        run: |
+          # O'zingizning api_id / api_hash
+          sed -i "s/APP_ID = [0-9]*;/APP_ID = ${{ secrets.TG_API_ID }};/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+          sed -i "s/APP_HASH = \"[0-9a-f]*\";/APP_HASH = \"${{ secrets.TG_API_HASH }}\";/" TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+          # Paket nomi va ilova nomi
+          sed -i 's/org.telegram.messenger.web/uz.foragram.app/g' TMessagesProj_App/build.gradle
+          sed -i 's#<string name="AppName">[^<]*</string>#<string name="AppName">ForaGram</string>#' TMessagesProj/src/main/res/values/strings.xml
+
+      - name: Ghost rejim (o'qildi, yozmoqda, onlayn yashirin)
+        working-directory: tg
+        run: |
+          cat > TMessagesProj/src/main/java/org/telegram/messenger/GhostMode.java <<'EOF'
+          package org.telegram.messenger;
+
+          import android.content.Context;
+          import org.telegram.tgnet.TLObject;
+
+          public class GhostMode {
+              public static boolean enabled() {
+                  try {
+                      return ApplicationLoader.applicationContext
+                          .getSharedPreferences("foragram", Context.MODE_PRIVATE)
+                          .getBoolean("ghost", true);
+                  } catch (Throwable t) { return false; }
+              }
+              public static void set(boolean v) {
+                  ApplicationLoader.applicationContext
+                      .getSharedPreferences("foragram", Context.MODE_PRIVATE)
+                      .edit().putBoolean("ghost", v).apply();
+              }
+              public static boolean block(TLObject o) {
+                  if (o == null || !enabled()) return false;
+                  String n = o.getClass().getSimpleName();
+                  return n.equals("TL_messages_readHistory")
+                      || n.equals("TL_channels_readHistory")
+                      || n.equals("TL_messages_setTyping")
+                      || n.equals("TL_account_updateStatus");
+              }
+          }
+          EOF
+          cat > /tmp/patch.py <<'EOF'
+          import re, sys
+          p = "TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java"
+          s = open(p, encoding="utf-8").read()
+          rx = re.compile(r"(public\s+int\s+sendRequest\w*\(\s*(?:final\s+)?TLObject\s+(\w+)\s*,[^)]*\)\s*\{)")
+          s, n = rx.subn(lambda m: m.group(1) + "\n        if (org.telegram.messenger.GhostMode.block(" + m.group(2) + ")) { return 0; }\n", s)
+          if n == 0:
+              print("sendRequest topilmadi"); sys.exit(1)
+          open(p, "w", encoding="utf-8").write(s)
+          print("patched", n)
+          EOF
+          python3 /tmp/patch.py
+
+      - name: Dizayn, ikonka va ghost tugmasi
+        working-directory: tg
+        run: |
+          pip install pillow
+          cat > /tmp/design.py <<'EOF'
+          import re, glob
+          from PIL import Image, ImageDraw
+
+          J = "TMessagesProj/src/main/java/org/telegram/"
+
+          def patch(path, rx, code, label):
+              try:
+                  s = open(path, encoding="utf-8").read()
+                  s2, n = re.subn(rx, lambda m: m.group(1) + code, s, count=1)
+                  if n:
+                      open(path, "w", encoding="utf-8").write(s2)
+                      print("OK:", label)
+                  else:
+                      print("OGOHLANTIRISH: topilmadi ->", label)
+              except Exception as e:
+                  print("OGOHLANTIRISH:", label, e)
+
+          # 1) Birinchi ochilishda kunduzgi iOS tema
+          patch(J + "messenger/ApplicationLoader.java",
+                r"(public void onCreate\(\)\s*\{\s*super\.onCreate\(\);)",
+                '\n        try { android.content.SharedPreferences sp = getSharedPreferences("mainconfig", MODE_PRIVATE);'
+                ' if (!sp.getBoolean("nice_init", false)) { sp.edit().putString("theme", "Day")'
+                '.putString("nighttheme", "Day").putBoolean("nice_init", true).apply(); } } catch (Throwable t) {}\n',
+                "kunduzgi iOS tema")
+
+          # 2) Chatlar ro'yxati tepa paneli uzoq bosilsa ghost rejim yoqiladi/o'chadi
+          patch(J + "ui/DialogsActivity.java",
+                r"(actionBar\.setAllowOverlayTitle\(true\);)",
+                '\n        actionBar.setOnLongClickListener(gv -> { boolean gOn = !org.telegram.messenger.GhostMode.enabled();'
+                ' org.telegram.messenger.GhostMode.set(gOn);'
+                ' android.widget.Toast.makeText(context, gOn ? "Ghost rejim YOQILDI" : "Ghost rejim O\'CHIRILDI",'
+                ' android.widget.Toast.LENGTH_SHORT).show(); return true; });\n',
+                "ghost tugmasi")
+
+          # 3) ForaGram ikonkasi: sizning rasmingiz, barcha o'lchamlarda
+          src = Image.open("../nice/foragram_icon.png").convert("RGBA")
+
+          def make(size, foreground):
+              if foreground:
+                  # adaptive ikonka: 66% xavfsiz zona, atrofi shaffof
+                  inner = int(size * 0.66)
+                  canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+                  small = src.resize((inner, inner), Image.LANCZOS)
+                  canvas.alpha_composite(small, ((size - inner) // 2, (size - inner) // 2))
+                  return canvas
+              return src.resize((size, size), Image.LANCZOS)
+
+          n = 0
+          for f in glob.glob("TMessagesProj_App/src/**/res/mipmap-*/ic_launcher*.png", recursive=True):
+              try:
+                  size = Image.open(f).size[0]
+                  name = f.lower()
+                  if "background" in name:
+                      Image.new("RGBA", (size, size), (6, 20, 70, 255)).save(f)
+                  else:
+                      make(size, "foreground" in name).save(f)
+                  n += 1
+              except Exception as e:
+                  print("OGOHLANTIRISH ikonka:", f, e)
+          print("ikonkalar almashtirildi:", n)
+          EOF
+          python3 /tmp/design.py
+
+      - name: iOS ranglari va pastdagi tab panel
+        working-directory: tg
+        run: |
+          cat > /tmp/ios.py <<'EOF'
+          import re, sys
+          variant = sys.argv[1]
+
+          # iOS ko'k rang (topilmasa ogohlantiradi, build to'xtamaydi)
+          p = "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/Theme.java"
+          try:
+              s = open(p, encoding="utf-8").read()
+              for k in ["key_chats_actionBackground", "key_chats_unreadCounter"]:
+                  s, n = re.subn(r"(defaultColors\.put\(" + k + r",\s*)0x[0-9a-fA-F]+", r"\g<1>0xff007aff", s, count=1)
+                  print("OK" if n else "OGOHLANTIRISH: topilmadi", k)
+              open(p, "w", encoding="utf-8").write(s)
+          except Exception as e:
+              print("OGOHLANTIRISH rang:", e)
+
+          if variant != "tabbar":
+              print("tab panelsiz variant"); sys.exit(0)
+
+          JAVA = """
+                  {
+                      android.widget.LinearLayout nbBar = new android.widget.LinearLayout(context);
+                      nbBar.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+                      nbBar.setBackgroundColor(0xF2F8F8F8);
+                      String[] nbTitles = {"\\uD83D\\uDC64\\nKontaktlar", "\\uD83D\\uDCDE\\nQo'ng'iroqlar", "\\uD83D\\uDCAC\\nChatlar", "\\u2699\\nSozlamalar"};
+                      for (int nbI = 0; nbI < 4; nbI++) {
+                          final int nbIdx = nbI;
+                          android.widget.TextView nbTv = new android.widget.TextView(context);
+                          nbTv.setText(nbTitles[nbI]);
+                          nbTv.setGravity(android.view.Gravity.CENTER);
+                          nbTv.setTextSize(11);
+                          nbTv.setTextColor(nbIdx == 2 ? 0xFF007AFF : 0xFF8E8E93);
+                          nbTv.setOnClickListener(nbv -> {
+                              if (nbIdx == 0) presentFragment(new ContactsActivity((android.os.Bundle) null));
+                              else if (nbIdx == 1) presentFragment(new CallLogActivity());
+                              else if (nbIdx == 3) {
+                                  android.os.Bundle nbBundle = new android.os.Bundle();
+                                  nbBundle.putLong("user_id", org.telegram.messenger.UserConfig.getInstance(currentAccount).getClientUserId());
+                                  presentFragment(new ProfileActivity(nbBundle));
+                              }
+                          });
+                          nbBar.addView(nbTv, new android.widget.LinearLayout.LayoutParams(0, -1, 1f));
+                      }
+                      contentView.addView(nbBar, org.telegram.ui.Components.LayoutHelper.createFrame(-1, 52, android.view.Gravity.BOTTOM));
+                  }
+          """
+          p = "TMessagesProj/src/main/java/org/telegram/ui/DialogsActivity.java"
+          try:
+              s = open(p, encoding="utf-8").read()
+              s2, n = re.subn(r"(fragmentView\s*=\s*contentView;)", lambda m: m.group(1) + JAVA, s, count=1)
+              if n:
+                  open(p, "w", encoding="utf-8").write(s2)
+                  print("OK: tab panel")
+              else:
+                  print("OGOHLANTIRISH: tab panel joyi topilmadi")
+          except Exception as e:
+              print("OGOHLANTIRISH tab panel:", e)
+          EOF
+          python3 /tmp/ios.py ${{ matrix.variant }}
+
+      - name: Oflayn rejim (media doim saqlansin)
+        working-directory: tg
+        run: |
+          cat > /tmp/offline.py <<'EOF'
+          import re
+          p = "TMessagesProj/src/main/java/org/telegram/messenger/SharedConfig.java"
+          try:
+              s = open(p, encoding="utf-8").read()
+              s2, n = re.subn(r'getInt\("keep_media",\s*[^)]*?\)(?=\s*;)', 'getInt("keep_media", 2)', s, count=1)
+              if n:
+                  open(p, "w", encoding="utf-8").write(s2)
+                  print("OK: media doim saqlanadi")
+              else:
+                  print("OGOHLANTIRISH: keep_media topilmadi")
+          except Exception as e:
+              print("OGOHLANTIRISH oflayn:", e)
+          EOF
+          python3 /tmp/offline.py
+
+      - name: APK yig'ish
+        working-directory: tg
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon -Dorg.gradle.jvmargs="-Xmx4g"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ForaGram-APK-${{ matrix.variant }}
+          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
