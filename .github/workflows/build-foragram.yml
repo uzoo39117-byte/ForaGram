@@ -33,8 +33,11 @@ jobs:
         run: |
           SDKM=$(ls $ANDROID_HOME/cmdline-tools/*/bin/sdkmanager | head -1)
           echo "sdkmanager: $SDKM"
-          yes | $SDKM --licenses > /dev/null || true
-          $SDKM "ndk;21.4.7075529" "cmake;3.10.2.4988" "platforms;android-33" "build-tools;33.0.0"
+          yes | $SDKM --sdk_root=$ANDROID_HOME --licenses > /dev/null || true
+          for p in "platforms;android-33" "build-tools;33.0.0" "ndk;21.4.7075529" "cmake;3.10.2.4988"; do
+            $SDKM --sdk_root=$ANDROID_HOME "$p" || echo "OGOHLANTIRISH: $p o'rnatilmadi, gradle o'zi yuklaydi"
+          done
+          true
 
       - name: ForaGram qilib sozlash
         working-directory: tg
